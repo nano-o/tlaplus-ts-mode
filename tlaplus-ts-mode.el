@@ -1,0 +1,657 @@
+;;; tlaplus-ts-mode.el --- Edit TLA+ specifications -*- lexical-binding: t; -*-
+;;
+;; Copyright (C) 2025 Giuliano Losa
+;; Portions copyright (C) 2024 Raven Hallsby
+;; Portions copyright (C) 2021 Carl Thuringer
+;;
+;; Author: Giuliano Losa
+;; Created: November 16, 2025
+;; Modified: December 4, 2026
+;; Version: 0.0.1
+;; Keywords: languages
+;; Package-Requires: ((emacs "29.1"))
+;; SPDX-License-Identifier: GPL-3.0-or-later
+;;
+;; This program is free software: you can redistribute it and/or modify it
+;; under the terms of the GNU General Public License as published by the Free
+;; Software Foundation, either version 3 of the License, or (at your option)
+;; any later version.
+;;
+;; This program is distributed in the hope that it will be useful, but WITHOUT
+;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;; FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License for
+;; more details.
+;;
+;; You should have received a copy of the GNU General Public License along
+;; with this program.  If not, see <https://www.gnu.org/licenses/>.
+;;
+;;; Commentary:
+;;
+;; Tree-sitter font-locking was adapted from Raven Hallsby's tlaplus-mode
+;; in November 2025.  The mode has since gained its own navigation and
+;; comment-editing commands.
+;; https://github.com/KarlJoad/tlaplus-mode
+;;
+;;; Code:
+
+(require 'treesit)
+(require 'imenu)
+(require 'xref)
+(require 'cl-lib)
+(declare-function archive-zip-extract "arc-mode" (archive name))
+
+(defgroup tlaplus-ts-mode nil
+  "Editing TLA+ specifications."
+  :group 'languages)
+
+(defcustom tlaplus-ts-mode-module-search-path nil
+  "Additional directories or tools JARs used to find TLA+ modules.
+Search the current directory and its parents up to the Git root first,
+then these paths and TLA_LIBRARY.  Relative paths are relative to the
+current buffer's directory.  Standard modules can also be read from a
+tla2tools.jar in those directories, or the TLA2TOOLS_JAR environment path."
+  :type '(repeat (choice directory file))
+  :group 'tlaplus-ts-mode)
+
+(defconst tlaplus-ts-mode--comment-box-margin 6
+  "Columns occupied by the left and right comment-box delimiters and spaces.")
+
+(defun tlaplus-ts-mode--comment-fill-column (width)
+  (max 1 (- width tlaplus-ts-mode--comment-box-margin)))
+
+(defun tlaplus-ts-mode--set-comment-box-width (symbol width)
+  (let ((previous (and (default-boundp symbol) (default-value symbol))))
+    (set-default-toplevel-value symbol width)
+    (dolist (buffer (buffer-list))
+      (with-current-buffer buffer
+        (when (and (derived-mode-p 'tlaplus-ts-mode)
+                   (not (assq 'fill-column file-local-variables-alist))
+                   (not (assq 'fill-column dir-local-variables-alist))
+                   (or (not (local-variable-p 'fill-column))
+                       (and (integerp previous)
+                            (equal fill-column
+                                   (tlaplus-ts-mode--comment-fill-column previous)))))
+          (setq-local fill-column (tlaplus-ts-mode--comment-fill-column width)))))))
+
+(defcustom tlaplus-ts-mode-comment-box-width 77
+  "Default width in columns for a TLA+ comment box, including its borders.
+The default matches the TLA+ Toolbox right margin.  The mode's default
+prose fill column leaves room for the comment-box delimiters and spaces."
+  :type 'integer
+  :set #'tlaplus-ts-mode--set-comment-box-width
+  :group 'tlaplus-ts-mode)
+
+(defvar tlaplus-ts-mode-syntax-table
+  (let ((table (make-syntax-table)))
+    (modify-syntax-entry ?_ "_" table)
+    (modify-syntax-entry ?\( "()1n" table)
+    (modify-syntax-entry ?* ". 23n" table)
+    (modify-syntax-entry ?\) ")(4n" table)
+    (modify-syntax-entry ?\n "> b" table)
+    table)
+  "Syntax table supporting nested TLA+ block comments.")
+
+(defconst tlaplus-ts-mode--syntax-propertize
+  (syntax-propertize-rules
+   ;; Keep backslash's escape syntax in strings and for TLA+ operators.
+   ;; Outside strings and comments, a backslash before * starts a line comment.
+   ((concat "\\(" (regexp-quote "\\") "\\)\\*")
+    (1 (unless (save-excursion
+                 (nth 8 (syntax-ppss (match-beginning 1))))
+         (string-to-syntax "< b")))))
+  "Function marking TLA+ line comments for syntax parsing.")
+
+(defvar tlaplus-ts-mode-treesit-font-lock-feature-list
+  '((comment definition)
+    (keyword string)
+    (constant number declaration)
+    ())
+  "Features enabled at each tree-sitter font-lock level.")
+
+(defun tlaplus-ts-mode--font-lock-settings ()
+  "Tree-sitter font-lock settings."
+  (treesit-font-lock-rules
+   ;; Highlight comments
+   :language 'tlaplus
+   :override 'keep
+   :feature 'comment
+   `(((block_comment_text) @font-lock-comment-face)
+     (comment) @font-lock-comment-face
+     (extramodular_text) @font-lock-comment-face
+     (block_comment "(*" @font-lock-comment-delimiter-face)
+     (block_comment "*)" @font-lock-comment-delimiter-face))
+
+   ;; Font-lock rules are applied sequentially, so later rules can override
+   ;; earlier faces to "undo" comment styling where needed.
+   ;; Keep PlusCal algorithms in the default face even though they live in
+   ;; block comments.
+   :language 'tlaplus
+   :override t
+   :feature 'comment
+   `(((block_comment (pcal_algorithm)) @default))
+
+   ;; Reapply comment face after the PlusCal override.
+   :language 'tlaplus
+   :override t
+   :feature 'comment
+   `(((comment) @font-lock-comment-face)
+     ((block_comment_text) @font-lock-comment-face)
+     ((block_comment "(*" @font-lock-comment-delimiter-face))
+     ((block_comment "*)" @font-lock-comment-delimiter-face)))
+
+   ;; Definition names, including symbolic operators and functions.
+   :language 'tlaplus
+   :override t
+   :feature 'definition
+   '((operator_definition name: (_) @font-lock-function-name-face)
+     (function_definition name: (_) @font-lock-function-name-face)
+     (theorem name: (identifier) @font-lock-function-name-face))
+
+   :language 'tlaplus
+   :override 'keep
+   :feature 'keyword
+   '(["MODULE" "EXTENDS" "CONSTANT" "CONSTANTS" "VARIABLE" "VARIABLES"
+      "RECURSIVE" "LOCAL" "INSTANCE" "WITH"
+      "ASSUME" "ASSUMPTION" "AXIOM" "THEOREM" "LEMMA" "COROLLARY" "PROPOSITION"
+      "PROOF" "BY" "OBVIOUS" "OMITTED" "DEF" "DEFS" "USE" "HIDE" "ONLY"
+      "DEFINE" "SUFFICES" "HAVE" "TAKE" "WITNESS" "PICK" "CASE" "QED"
+      "IF" "THEN" "ELSE" "LET" "IN" "CHOOSE" "EXCEPT" "OTHER"]
+     @font-lock-keyword-face)
+
+   :language 'tlaplus
+   :override 'keep
+   :feature 'string
+   '((string) @font-lock-string-face)
+
+   :language 'tlaplus
+   :override 'keep
+   :feature 'constant
+   '((boolean) @font-lock-constant-face)
+
+   :language 'tlaplus
+   :override 'keep
+   :feature 'number
+   '([(nat_number) (real_number) (binary_number) (octal_number) (hex_number)]
+     @font-lock-number-face)
+
+   :language 'tlaplus
+   :override 'keep
+   :feature 'declaration
+   '((module name: (identifier) @font-lock-type-face)
+     (extends (identifier_ref) @font-lock-type-face)
+     (constant_declaration (identifier) @font-lock-constant-face)
+     (constant_declaration
+      (operator_declaration name: (identifier) @font-lock-constant-face))
+     (variable_declaration (identifier) @font-lock-variable-name-face))))
+
+(defun tlaplus-ts-mode--declaration-names (node)
+  "Return the name nodes declared or imported directly by NODE."
+  (delq nil
+        (mapcar (lambda (child)
+                  (pcase (treesit-node-type child)
+                    ((or "identifier" "identifier_ref") child)
+                    ("operator_declaration"
+                     (treesit-node-child-by-field-name child "name"))))
+                (treesit-node-children node t))))
+
+(defun tlaplus-ts-mode--operator-name (node)
+  "Return the name node of an operator or function defined by NODE."
+  (when (equal (treesit-node-type node) "local_definition")
+    (setq node (treesit-node-child node 0 t)))
+  (when (and node (member (treesit-node-type node)
+                         '("operator_definition" "function_definition")))
+    (treesit-node-child-by-field-name node "name")))
+
+(defun tlaplus-ts-mode--imenu-create-index ()
+  "Index module-level names in the current TLA+ buffer.
+Group operators, constants, variables, and EXTENDS imports in source order.
+Do not descend into expressions, proofs, comments, or nested modules."
+  (save-excursion
+    (save-restriction
+      (widen)
+      (when (treesit-parser-list)
+        (let ((root (treesit-buffer-root-node 'tlaplus))
+              (index (list (list "Operators") (list "Constants")
+                           (list "Variables") (list "Imports"))))
+          ;; An unfinished definition can make the whole module an ERROR
+          ;; node.  Still index intact declarations directly inside it.
+          (dolist (module (if (equal (treesit-node-type root) "ERROR")
+                              (list root)
+                            (treesit-node-children root t)))
+            (when (member (treesit-node-type module) '("module" "ERROR"))
+              (dolist (node (treesit-node-children module t))
+                ;; LOCAL definitions still belong to the surrounding module.
+                (when (equal (treesit-node-type node) "local_definition")
+                  (setq node (car (treesit-node-children node t))))
+                (when node
+                  (let (group names)
+                    (pcase (treesit-node-type node)
+                      ((or "operator_definition" "function_definition")
+                       (setq group "Operators"
+                             names (list (tlaplus-ts-mode--operator-name node))))
+                      ("constant_declaration"
+                       (setq group "Constants"
+                             names (tlaplus-ts-mode--declaration-names node)))
+                      ("variable_declaration"
+                       (setq group "Variables"
+                             names (tlaplus-ts-mode--declaration-names node)))
+                      ("extends"
+                       (setq group "Imports"
+                             names (tlaplus-ts-mode--declaration-names node))))
+                    (dolist (name names)
+                      (when (and name
+                                 (not (treesit-node-check name 'has-error))
+                                 (not (treesit-node-check name 'missing))
+                                 (< (treesit-node-start name) (treesit-node-end name)))
+                        (let ((section (assoc group index)))
+                          (push (cons (treesit-node-text name t)
+                                      (treesit-node-start name))
+                                (cdr section))))))))))
+          (delq nil (mapcar (lambda (section)
+                              (when (cdr section)
+                                (cons (car section) (nreverse (cdr section)))))
+                            index)))))))
+
+(defun tlaplus-ts-mode--module-at-point ()
+  "Return the EXTENDS or INSTANCE module name at point, or nil."
+  (when (treesit-parser-list)
+    (let* ((node (treesit-node-at (point) 'tlaplus))
+           (parent (and node (treesit-node-parent node))))
+      (when (and parent
+                 (equal (treesit-node-type node) "identifier_ref")
+                 (<= (treesit-node-start node) (point) (treesit-node-end node))
+                 (or (equal (treesit-node-type parent) "extends")
+                     (and (equal (treesit-node-type parent) "instance")
+                          (treesit-node-eq node (car (treesit-node-children parent t))))))
+        (treesit-node-text node t)))))
+
+(defun tlaplus-ts-mode--module-paths ()
+  "Return module search paths in precedence order."
+  (let* ((directory (file-name-as-directory
+                     (expand-file-name (or (and buffer-file-name
+                                               (file-name-directory buffer-file-name))
+                                          default-directory))))
+         (root (or (locate-dominating-file directory ".git") directory))
+         (parent directory)
+         directories)
+    (while parent
+      (push parent directories)
+      (let ((next (file-name-directory (directory-file-name parent))))
+        (setq parent (unless (or (equal parent root) (equal parent next)) next))))
+    (delete-dups
+     (mapcar (lambda (path) (expand-file-name path directory))
+             (append (nreverse directories)
+                     tlaplus-ts-mode-module-search-path
+                     (split-string (or (getenv "TLA_LIBRARY") "") path-separator t)
+                     (when-let* ((jar (getenv "TLA2TOOLS_JAR")))
+                       (list jar)))))))
+
+(defun tlaplus-ts-mode--local-module (name)
+  "Find a nested module called NAME visible from point."
+  (when (treesit-parser-list)
+    (let ((node (treesit-node-at (point) 'tlaplus)))
+      (catch 'found
+        (while node
+          (when (equal (treesit-node-type node) "module")
+            (dolist (child (treesit-node-children node t))
+              (when (equal (treesit-node-type child) "module")
+                (let ((identifier (treesit-node-child-by-field-name child "name")))
+                  (when (and identifier (equal name (treesit-node-text identifier t)))
+                    (throw 'found (treesit-node-start identifier)))))))
+          (setq node (treesit-node-parent node)))))))
+
+(defun tlaplus-ts-mode--jar-module (jar name)
+  "Return a read-only buffer for standard module NAME in JAR, or nil."
+  (require 'arc-mode)
+  (let* ((jar (file-truename jar))
+         (buffer-name (format "*TLA+ %s (%s)*" name jar)))
+    (or (get-buffer buffer-name)
+        (with-temp-buffer
+          (when (and (equal 0 (archive-zip-extract
+                              jar (concat "tla2sany/StandardModules/" name ".tla")))
+                     (> (buffer-size) 0))
+            (let ((text (buffer-string))
+                  (buffer (get-buffer-create buffer-name)))
+              (with-current-buffer buffer
+                (setq default-directory (file-name-directory jar))
+                (insert text)
+                (tlaplus-ts-mode)
+                (goto-char (point-min))
+                (set-buffer-modified-p nil)
+                (setq buffer-read-only t))
+              buffer))))))
+
+(defun tlaplus-ts-mode--operator-reference-at-point ()
+  "Return the unqualified operator reference node at point, if any."
+  (when (treesit-parser-list)
+    (let ((node (treesit-node-at (point) 'tlaplus)))
+      ;; Accept point just after a name, including before an argument list.
+      (when (and (> (point) (point-min))
+                 (not (and (equal (treesit-node-type node) "identifier_ref")
+                           (<= (treesit-node-start node) (point)))))
+        (setq node (treesit-node-at (1- (point)) 'tlaplus)))
+      (when (and (equal (treesit-node-type node) "identifier_ref")
+                 (<= (treesit-node-start node) (point) (treesit-node-end node)))
+        (let* ((parent (treesit-node-parent node))
+               (callee (if (and (equal (treesit-node-type parent) "bound_op")
+                                (equal (treesit-node-field-name node) "name"))
+                           parent
+                         node)))
+          (unless (or (member (treesit-node-type parent)
+                              '("extends" "instance" "subexpr_component"))
+                      (and (equal (treesit-node-type parent) "record_value")
+                           (not (treesit-node-eq node (treesit-node-child parent 0 t))))
+                      (and (equal (treesit-node-type parent) "substitution")
+                           (treesit-node-eq node (treesit-node-child parent 0 t)))
+                      (and (equal (treesit-node-type (treesit-node-parent callee)) "prefixed_op")
+                           (equal (treesit-node-field-name callee) "op"))
+                      (equal (treesit-node-type (treesit-node-parent callee)) "subexpr_component"))
+            node))))))
+
+(defun tlaplus-ts-mode--binds-name-p (node name)
+  "Return non-nil if NODE binds NAME as a parameter or quantified variable."
+  (pcase (treesit-node-type node)
+    ("identifier" (equal (treesit-node-text node t) name))
+    ("operator_declaration"
+     (tlaplus-ts-mode--binds-name-p (treesit-node-child-by-field-name node "name") name))
+    ("quantifier_bound"
+     (cl-some (lambda (child)
+                (and (equal (treesit-node-field-name child) "intro")
+                     (tlaplus-ts-mode--binds-name-p child name)))
+              (treesit-node-children node t)))
+    ("tuple_of_identifiers"
+     (cl-some (lambda (child) (tlaplus-ts-mode--binds-name-p child name))
+              (treesit-node-children node t)))))
+
+(defun tlaplus-ts-mode--shadows-operator-p (scope child name)
+  "Return non-nil if SCOPE binds NAME across its immediate child CHILD."
+  (let ((type (treesit-node-type scope)))
+    (and (member type '("operator_definition" "module_definition" "function_definition"
+                        "bounded_quantification" "unbounded_quantification"
+                        "choose" "function_literal" "set_filter" "set_map" "lambda"))
+         (not (or (equal (treesit-node-type child) "quantifier_bound")
+                  (and (equal type "choose") (equal (treesit-node-field-name child) "set"))))
+         (cl-some (lambda (binding)
+                    (and (or (equal type "lambda")
+                             (equal (treesit-node-type binding) "quantifier_bound")
+                             (member (treesit-node-field-name binding) '("parameter" "intro")))
+                         (tlaplus-ts-mode--binds-name-p binding name)))
+                  (treesit-node-children scope t)))))
+
+(defun tlaplus-ts-mode--find-operator-name (nodes name)
+  "Return the definition name matching NAME among NODES."
+  (cl-some (lambda (node)
+             (let ((identifier (tlaplus-ts-mode--operator-name node)))
+               (when (and identifier (equal (treesit-node-text identifier t) name))
+                 identifier)))
+           nodes))
+
+(defun tlaplus-ts-mode--operator-definition (&optional name)
+  "Find the definition of NAME, defaulting to the operator at point."
+  (save-restriction
+    (widen)
+    (when-let* ((reference (tlaplus-ts-mode--operator-reference-at-point)))
+      (let ((name (or name (treesit-node-text reference t)))
+            (child reference)
+            (scope (treesit-node-parent reference)))
+        (catch 'definition
+          (while scope
+            (pcase (treesit-node-type scope)
+              ("module"
+               (throw 'definition
+                      (tlaplus-ts-mode--find-operator-name (treesit-node-children scope t) name)))
+              ("let_in"
+               ;; LET definitions are visible in later definitions and in IN.
+               ;; A RECURSIVE declaration also makes its operator visible earlier.
+               (let* ((children (treesit-node-children scope t))
+                      (earlier (cl-loop for node in children
+                                        until (treesit-node-eq node child)
+                                        collect node))
+                      (recursive (cl-some
+                                  (lambda (node)
+                                    (and (equal (treesit-node-type node) "recursive_declaration")
+                                         (cl-find name (tlaplus-ts-mode--declaration-names node)
+                                                  :key (lambda (id) (treesit-node-text id t))
+                                                  :test #'equal)))
+                                  earlier)))
+                 (when-let* ((definition (tlaplus-ts-mode--find-operator-name
+                                          (if recursive children earlier) name)))
+                   (throw 'definition definition))))
+              (_ (when (tlaplus-ts-mode--shadows-operator-p scope child name)
+                   (throw 'definition nil))))
+            (setq child scope
+                  scope (treesit-node-parent scope))))))))
+
+(defun tlaplus-ts-mode--xref-backend ()
+  "Provide navigation for module imports and locally defined operators."
+  (cond ((tlaplus-ts-mode--module-at-point) 'tlaplus-ts-module)
+        ((tlaplus-ts-mode--operator-definition) 'tlaplus-ts-operator)))
+
+(cl-defmethod xref-backend-identifier-at-point ((_backend (eql tlaplus-ts-operator)))
+  (save-restriction
+    (widen)
+    (when-let* ((node (tlaplus-ts-mode--operator-reference-at-point)))
+      (treesit-node-text node t))))
+
+(cl-defmethod xref-backend-definitions ((_backend (eql tlaplus-ts-operator)) name)
+  (when-let* ((node (tlaplus-ts-mode--operator-definition name)))
+    (list (xref-make name (xref-make-buffer-location (current-buffer) (treesit-node-start node))))))
+
+(cl-defmethod xref-backend-identifier-at-point ((_backend (eql tlaplus-ts-module)))
+  (tlaplus-ts-mode--module-at-point))
+
+(cl-defmethod xref-backend-definitions ((_backend (eql tlaplus-ts-module)) name)
+  (when (string-match-p (rx string-start (+ (any alnum "_")) string-end) name)
+    (let* ((local (tlaplus-ts-mode--local-module name))
+           (paths (tlaplus-ts-mode--module-paths))
+           (file (cl-loop for path in paths
+                          for candidate = (expand-file-name (concat name ".tla") path)
+                          when (and (file-directory-p path) (file-readable-p candidate)
+                                    (not (file-directory-p candidate)))
+                          return candidate))
+           (location
+            (cond
+             (local (xref-make-buffer-location (current-buffer) local))
+             (file (xref-make-file-location file 1 0))
+             (t
+              (cl-loop for path in paths
+                       for jar = (if (file-directory-p path)
+                                     (expand-file-name "tla2tools.jar" path)
+                                   path)
+                       when (file-readable-p jar)
+                       thereis (when-let* ((buffer (tlaplus-ts-mode--jar-module jar name)))
+                                 (xref-make-buffer-location buffer 1)))))))
+      (when location (list (xref-make name location))))))
+
+(defun tlaplus-ts-mode-newline ()
+  "Insert a newline and keep indentation.
+If point is between `{` and `}`, open a blank line and indent the closing brace."
+  (interactive)
+  (if (and (eq (char-before) ?{) (eq (char-after) ?}))
+      (progn
+        (newline)
+        (when (functionp indent-line-function)
+          (funcall indent-line-function))
+        (save-excursion
+          (newline)
+          (when (functionp indent-line-function)
+            (funcall indent-line-function))))
+    (newline)
+    (when (functionp indent-line-function)
+      (funcall indent-line-function))))
+
+;;;###autoload
+(define-derived-mode tlaplus-ts-mode prog-mode "TLA+"
+  "Major mode for editing TLA+ files."
+  :syntax-table tlaplus-ts-mode-syntax-table
+  :abbrev-table nil
+  (setq-local fill-column (tlaplus-ts-mode--comment-fill-column
+                           tlaplus-ts-mode-comment-box-width)
+              comment-start "\\* "
+              comment-end ""
+              comment-start-skip (concat (regexp-quote "\\*") "[ \t]*")
+              comment-use-syntax t
+              syntax-propertize-function tlaplus-ts-mode--syntax-propertize)
+  (when (boundp 'evil-nerd-commenter-comment-start)
+    (setq-local evil-nerd-commenter-comment-start "\\* "))
+  (setq-local indent-tabs-mode 'nil)
+  (setq-local indent-line-function #'indent-relative-first-indent-point)
+  (local-set-key (kbd "RET") #'tlaplus-ts-mode-newline)
+  (setq-local tab-always-indent nil)
+  (add-hook 'xref-backend-functions #'tlaplus-ts-mode--xref-backend nil t)
+  (local-set-key (kbd "TAB") #'tab-to-tab-stop)
+  ;; Configuration that is only possible if tree-sitter is present and ready
+  ;; for TLA+ code.
+  ;; FIXME: We only support tree-sitter-based parsing, so if you do NOT have
+  ;; tree-sitter, we should really error and print a message.
+  (when (treesit-ready-p 'tlaplus)
+    (treesit-parser-create 'tlaplus)
+
+    ;; Font-locking (Syntax Highlighting)
+    (setq-local treesit-font-lock-feature-list
+                tlaplus-ts-mode-treesit-font-lock-feature-list)
+    (setq-local treesit-font-lock-settings (tlaplus-ts-mode--font-lock-settings))
+
+    ;; Finally, set up Emacs' treesit manager & tree-sitter for use.
+    (treesit-major-mode-setup)
+    (setq-local imenu-create-index-function #'tlaplus-ts-mode--imenu-create-index
+                imenu-auto-rescan t)))
+
+;;; TLA+ Comment Box Functions
+
+(defun tlaplus-comment-box (start end &optional width)
+  "Wrap the region between START and END in a TLA+ comment box.
+WIDTH defaults to `tlaplus-ts-mode-comment-box-width'.  A numeric prefix
+argument sets the width for this invocation.  Long lines keep their text
+and can extend past the border."
+  (interactive
+   (list (region-beginning) (region-end)
+         (and current-prefix-arg (prefix-numeric-value current-prefix-arg))))
+  (setq width (or width tlaplus-ts-mode-comment-box-width))
+  (unless (and (integerp width) (>= width 6))
+    (user-error "TLA+ comment box width must be an integer of at least 6"))
+  (let* ((border (concat "(*" (make-string (- width 4) ?*) "*)"))
+         (text (buffer-substring start end))
+         ;; Remove trailing newline if present
+         (text (if (string-suffix-p "\n" text)
+                   (substring text 0 -1)
+                 text))
+         (lines (split-string text "\n"))
+         (wrapped-lines '()))
+
+    ;; Process each line and wrap it
+    (dolist (line lines)
+      (let* ((display-width (string-width line))
+             (padding (max 0 (- width tlaplus-ts-mode--comment-box-margin display-width)))
+             (wrapped (format "(* %s%s *)" line (make-string padding ?\s))))
+        (push wrapped wrapped-lines)))
+
+    ;; Replace the region with the boxed version
+    (delete-region start end)
+    (goto-char start)
+    (insert border "\n")
+    (insert (mapconcat 'identity (nreverse wrapped-lines) "\n"))
+    (insert "\n" border "\n")))
+
+(defun tlaplus-remove-comment-box ()
+  "Remove a TLA+ comment box around point.
+Searches for the nearest box borders above and below point,
+validates that all lines are properly formatted comment lines,
+then removes the box formatting."
+  (interactive)
+  (let ((original-point (point))
+        (border-pattern "^(\\*\\*+\\*)[ \t]*$")
+        (comment-line-pattern "^(\\* \\(.*\\) \\*)[ \t]*$")
+        top-line bottom-line)
+
+    (save-excursion
+      ;; Find top border
+      (when (re-search-backward border-pattern nil t)
+        (setq top-line (line-number-at-pos)))
+
+      ;; Find bottom border
+      (goto-char original-point)
+      (when (re-search-forward border-pattern nil t)
+        (setq bottom-line (line-number-at-pos))))
+
+    ;; Check if borders were found
+    (if (not (and top-line bottom-line))
+        (message "No TLA+ comment box found.")
+
+      ;; Validate and remove the box
+      (save-excursion
+        (let ((valid t))
+          ;; Check lines between borders
+          (goto-char (point-min))
+          (forward-line (- top-line 1))
+          (forward-line 1) ; Skip top border
+
+          (while (and valid (< (line-number-at-pos) bottom-line))
+            (unless (looking-at comment-line-pattern)
+              (setq valid nil)
+              (message "Non-comment line detected between borders. Aborting."))
+            (forward-line 1))
+
+          (when valid
+            ;; Work from bottom to top to preserve line numbers
+            ;; Delete bottom border
+            (goto-char (point-min))
+            (forward-line (- bottom-line 1))
+            (delete-region (line-beginning-position) (min (point-max) (1+ (line-end-position))))
+
+            ;; Delete top border
+            (goto-char (point-min))
+            (forward-line (- top-line 1))
+            (delete-region (line-beginning-position) (min (point-max) (1+ (line-end-position))))
+
+            ;; Process content lines (now 2 lines closer to top)
+            (goto-char (point-min))
+            (forward-line (- top-line 1))
+            (dotimes (_ (- bottom-line top-line 1))
+              (when (looking-at comment-line-pattern)
+                (replace-match "\\1" nil nil)
+                (end-of-line)
+                (delete-horizontal-space))
+              (forward-line 1))
+
+            (message "TLA+ comment box removed.")))))))
+
+(defun tlaplus-remove-pluscal-translation ()
+  "Remove PlusCal translation blocks from the buffer.
+Match complete line-comment markers, including optional checksum annotations.
+Validate every marker pair before deleting anything.  Signal a `user-error'
+for missing, nested, or unmatched markers."
+  (interactive)
+  (save-excursion
+    (goto-char (point-min))
+    (let ((case-fold-search nil)
+          (marker-pattern
+           (rx line-start (* blank) "\\*" (+ blank)
+               (group (or "BEGIN" "END")) (+ blank) "TRANSLATION"
+               (optional (+ blank) "(" (* (not (any "\n\r"))) ")")
+               (* blank) line-end))
+          start regions)
+      (while (re-search-forward marker-pattern nil t)
+        (if (equal (match-string-no-properties 1) "BEGIN")
+            (if start
+                (user-error "Nested BEGIN TRANSLATION marker")
+              (setq start (line-beginning-position)))
+          (unless start
+            (user-error "END TRANSLATION without BEGIN TRANSLATION"))
+          (forward-line 1)
+          (push (cons start (point)) regions)
+          (setq start nil)))
+      (when start
+        (user-error "BEGIN TRANSLATION without END TRANSLATION"))
+      ;; Regions are collected in reverse order, so offsets remain valid.
+      (atomic-change-group
+        (dolist (region regions)
+          (delete-region (car region) (cdr region))))
+      (message "Removed %d PlusCal translation block(s)." (length regions)))))
+
+;; Add to auto-mode-alist to automatically use this mode for .tla files.
+;;;###autoload
+(add-to-list 'auto-mode-alist '("\\.tla\\'" . tlaplus-ts-mode))
+
+(provide 'tlaplus-ts-mode)
+;;; tlaplus-ts-mode.el ends here
