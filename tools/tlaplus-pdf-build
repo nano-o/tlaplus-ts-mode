@@ -1,0 +1,88 @@
+#!/bin/sh
+set -eu
+
+fail() {
+    printf '%s\n' "$*" >&2
+    exit 1
+}
+
+if [ "$#" -ne 1 ]; then
+    fail "Usage: tlaplus-pdf-build SOURCE.tla"
+fi
+case "$1" in
+    /*) source_file=$1 ;;
+    *) source_file="$PWD/$1" ;;
+esac
+source_name=${source_file##*/}
+case "$source_name" in
+    -*|.tla) fail "Expected a TLA+ module filename, got $source_name." ;;
+    *.tla) module=${source_name%.tla} ;;
+    *) fail "Expected a .tla file, got $source_name." ;;
+esac
+[ -f "$source_file" ] || fail "Source file does not exist: $source_file"
+source_dir=$(CDPATH='' cd -P "${source_file%/*}/" && pwd -P)
+source_file="$source_dir/$source_name"
+output_dir="$source_dir/pdf"
+
+case "$0" in
+    /*) script=$0 ;;
+    *) script="$PWD/$0" ;;
+esac
+tools_dir=$(CDPATH='' cd -P "${script%/*}/" && pwd -P)
+
+jar=${TLA2TOOLS_JAR:-}
+if [ -z "$jar" ] && [ -n "${TLA_TOOLING_ROOT:-}" ]; then
+    case "$TLA_TOOLING_ROOT" in
+        /*) tooling=$TLA_TOOLING_ROOT ;;
+        *) tooling="$PWD/$TLA_TOOLING_ROOT" ;;
+    esac
+    jar=$(cd "$source_dir" && "$tooling/bin/tla-tooling" path tla2tools) ||
+        fail "Set TLA2TOOLS_JAR to the path to tla2tools.jar."
+fi
+[ -n "$jar" ] && [ -f "$jar" ] || fail "Set TLA2TOOLS_JAR to the path to tla2tools.jar."
+case "$jar" in
+    /*) ;;
+    *) jar="$PWD/$jar" ;;
+esac
+
+java=${JAVA_HOME:+$JAVA_HOME/bin/}java
+case "$java" in
+    /*|java) ;;
+    *) java="$PWD/$java" ;;
+esac
+command -v "$java" >/dev/null || fail "A JDK is required. Set JAVA_HOME or put java on PATH."
+command -v pdflatex >/dev/null || fail "Install pdfLaTeX and put pdflatex on PATH."
+
+work=$(mktemp -d "$source_dir/.tlaplus-pdf.XXXXXX")
+trap 'rm -rf "$work"' 0
+trap 'exit 1' HUP INT TERM
+cp "$source_file" "$work/$source_name"
+(
+    cd "$work"
+    "$java" -cp "$jar" tla2tex.TLA -number \
+        -latexCommand 'pdflatex -draftmode -halt-on-error -interaction=nonstopmode' \
+        -nops -latexOutputExt tex -alignOut alignment -out "$module" "$source_name"
+    "$java" -cp "$jar" "$tools_dir/TlaPdf.java" "$source_name" "$module"
+    if ! pdflatex -synctex=-1 -halt-on-error -interaction=nonstopmode "$module.tex"; then
+        if [ -f "$module.log" ]; then
+            tail -n 40 "$module.log" >&2
+        fi
+        fail "pdfLaTeX failed while building $source_file."
+    fi
+    "$java" -cp "$jar" "$tools_dir/TlaPdf.java" --publish-synctex "$module"
+)
+
+for suffix in tex tla-map synctex.gz pdf; do
+    [ -s "$work/$module.$suffix" ] || fail "Build did not produce $module.$suffix."
+done
+mkdir -p "$output_dir"
+if command -v flock >/dev/null; then
+    exec 9<"$output_dir"
+    flock 9
+fi
+cmp -s "$source_file" "$work/$source_name" ||
+    fail "$source_name changed during typesetting. Run the build again."
+for suffix in tex tla-map synctex.gz pdf; do
+    mv "$work/$module.$suffix" "$output_dir/"
+done
+printf 'Wrote %s\n' "$output_dir/$module.pdf"

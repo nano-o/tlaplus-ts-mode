@@ -653,5 +653,9 @@ for missing, nested, or unmatched markers."
 ;;;###autoload
 (add-to-list 'auto-mode-alist '("\\.tla\\'" . tlaplus-ts-mode))
 
+;; Package autoloads handle PDF-first navigation before this mode loads.
+;; Load the optional library here as well for users who require a local clone.
+(require 'tlaplus-pdf nil t)
+
 (provide 'tlaplus-ts-mode)
 ;;; tlaplus-ts-mode.el ends here
