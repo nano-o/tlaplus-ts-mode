@@ -43,7 +43,8 @@ The mode activates automatically for `.tla` files. For an editing-only installat
 
 - `M-x imenu` lists module-level definitions, constants, variables, and imports.
 - `M-x xref-find-definitions` jumps to named operators and functions in the current module, including local `LET` definitions. It also opens module names in `EXTENDS` and `INSTANCE`.
-- `M-x tlaplus-comment-box` boxes the selected text. Customize `tlaplus-ts-mode-comment-box-width` to set both the box width and the default paragraph fill width. The default box is 77 columns wide. Use `M-x tlaplus-remove-comment-box` inside a box to remove it.
+- `M-x tlaplus-comment-box` boxes the selected text. Customize `tlaplus-ts-mode-comment-box-width` to set both the box width and the default paragraph fill width. The default box is 77 columns wide.
+- To edit a box, run `M-x tlaplus-remove-comment-box` inside it. Edit the text, then run `M-x tlaplus-comment-box` with point in that text and no active selection. It fills all paragraphs to the available width and restores the box. An active selection takes precedence.
 - `M-x tlaplus-remove-pluscal-translation` removes generated PlusCal translation blocks from the current buffer.
 
 Customize `tlaplus-ts-mode-module-search-path` or set `TLA_LIBRARY` for additional module directories. Set `TLA2TOOLS_JAR` to the path to `tla2tools.jar` to open bundled standard modules.

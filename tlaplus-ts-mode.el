@@ -519,102 +519,167 @@ If point is between `{` and `}`, open a blank line and indent the closing brace.
 
 ;;; TLA+ Comment Box Functions
 
+(defvar-local tlaplus-ts-mode--unboxed-comment-bounds nil
+  "Markers around the editable comment, detached when no comment is tracked.")
+
+(defun tlaplus-ts-mode--active-unboxed-comment-bounds ()
+  (let ((bounds tlaplus-ts-mode--unboxed-comment-bounds))
+    (and bounds (marker-buffer (car bounds)) bounds)))
+
+(defun tlaplus-ts-mode--unboxed-comment-at-point ()
+  (let ((bounds (tlaplus-ts-mode--active-unboxed-comment-bounds)))
+    (and bounds (<= (point-min) (car bounds) (point) (cdr bounds) (point-max))
+         bounds)))
+
+(defun tlaplus-ts-mode--unboxed-comment-positions ()
+  (when-let* ((bounds (tlaplus-ts-mode--active-unboxed-comment-bounds)))
+    (cons (marker-position (car bounds)) (marker-position (cdr bounds)))))
+
+(defun tlaplus-ts-mode--set-unboxed-comment-positions (positions)
+  ;; Reuse the markers so earlier text deletions can still undo their
+  ;; marker adjustments after a box or unbox is undone.
+  (when (and positions (not tlaplus-ts-mode--unboxed-comment-bounds))
+    (let ((end (make-marker)))
+      (set-marker-insertion-type end t)
+      (setq tlaplus-ts-mode--unboxed-comment-bounds (cons (make-marker) end))))
+  (when-let* ((bounds tlaplus-ts-mode--unboxed-comment-bounds))
+    (set-marker (car bounds) (car positions))
+    (set-marker (cdr bounds) (cdr positions))))
+
+(defun tlaplus-ts-mode--undo-unboxed-comment (positions restore)
+  "Restore POSITIONS if RESTORE is non-nil, and record the inverse entry."
+  (when restore
+    (tlaplus-ts-mode--set-unboxed-comment-positions positions))
+  (unless (eq buffer-undo-list t)
+    (push (list 'apply #'tlaplus-ts-mode--undo-unboxed-comment positions (not restore))
+          buffer-undo-list)))
+
+(defmacro tlaplus-ts-mode--change-comment-box (track &rest body)
+  "Run BODY atomically and record changes to comment bounds when TRACK is non-nil."
+  (declare (indent 1) (debug (form body)))
+  (let ((track-bounds (make-symbol "track-bounds")))
+    `(let ((,track-bounds ,track))
+       (atomic-change-group
+         ;; Restore the before-image after undoing the text.  The other
+         ;; entry queues the after-image to restore after redoing the text.
+         (when ,track-bounds
+           (tlaplus-ts-mode--undo-unboxed-comment
+            (tlaplus-ts-mode--unboxed-comment-positions) nil))
+         (prog1 (progn ,@body)
+           (when ,track-bounds
+             (push (list 'apply #'tlaplus-ts-mode--undo-unboxed-comment
+                         (tlaplus-ts-mode--unboxed-comment-positions) nil)
+                   buffer-undo-list)))))))
+
+(defun tlaplus-ts-mode--box-region (start end width &optional rebox)
+  "Box the text between START and END at WIDTH.
+When REBOX is non-nil, END is before the comment's final newline."
+  (let* ((border (concat "(*" (make-string (- width 4) ?*) "*)"))
+         (text (buffer-substring start end))
+         (text (if (and (not rebox) (string-suffix-p "\n" text))
+                   (substring text 0 -1)
+                 text))
+         (wrapped-lines nil))
+    (dolist (line (split-string text "\n"))
+      (let ((padding (max 0 (- width tlaplus-ts-mode--comment-box-margin
+                               (string-width line)))))
+        (push (format "(* %s%s *)" line (make-string padding ?\s)) wrapped-lines)))
+    (delete-region start end)
+    (goto-char start)
+    (insert border "\n" (mapconcat #'identity (nreverse wrapped-lines) "\n") "\n" border)
+    (save-restriction
+      (when rebox (widen))
+      (cond
+       ((not rebox) (insert "\n"))
+       ((eq (char-after) ?\n) (forward-char 1))
+       ((not (eobp)) (insert "\n"))))))
+
 (defun tlaplus-comment-box (start end &optional width)
   "Wrap the region between START and END in a TLA+ comment box.
-WIDTH defaults to `tlaplus-ts-mode-comment-box-width'.  A numeric prefix
-argument sets the width for this invocation.  Long lines keep their text
-and can extend past the border."
+Interactively, with no active region, fill and rebox the unboxed
+comment at point.  WIDTH defaults to `tlaplus-ts-mode-comment-box-width'.
+A numeric prefix argument sets the width for this invocation.
+When boxing a region, long lines keep their text and can extend past the border."
   (interactive
-   (list (region-beginning) (region-end)
-         (and current-prefix-arg (prefix-numeric-value current-prefix-arg))))
+   (let ((width (and current-prefix-arg (prefix-numeric-value current-prefix-arg))))
+     (if (or (use-region-p)
+             (and (not transient-mark-mode)
+                  (mark t)
+                  (not (tlaplus-ts-mode--unboxed-comment-at-point))))
+         (list (region-beginning) (region-end) width)
+       (list nil nil width))))
   (setq width (or width tlaplus-ts-mode-comment-box-width))
   (unless (and (integerp width) (>= width 6))
     (user-error "TLA+ comment box width must be an integer of at least 6"))
-  (let* ((border (concat "(*" (make-string (- width 4) ?*) "*)"))
-         (text (buffer-substring start end))
-         ;; Remove trailing newline if present
-         (text (if (string-suffix-p "\n" text)
-                   (substring text 0 -1)
-                 text))
-         (lines (split-string text "\n"))
-         (wrapped-lines '()))
-
-    ;; Process each line and wrap it
-    (dolist (line lines)
-      (let* ((display-width (string-width line))
-             (padding (max 0 (- width tlaplus-ts-mode--comment-box-margin display-width)))
-             (wrapped (format "(* %s%s *)" line (make-string padding ?\s))))
-        (push wrapped wrapped-lines)))
-
-    ;; Replace the region with the boxed version
-    (delete-region start end)
-    (goto-char start)
-    (insert border "\n")
-    (insert (mapconcat 'identity (nreverse wrapped-lines) "\n"))
-    (insert "\n" border "\n")))
+  (let ((bounds (tlaplus-ts-mode--active-unboxed-comment-bounds))
+        (rebox (and (null start) (null end))))
+    (when (and rebox (not (tlaplus-ts-mode--unboxed-comment-at-point)))
+      (user-error "Select text to box or place point in an unboxed comment"))
+    (tlaplus-ts-mode--change-comment-box bounds
+      (if rebox
+          (progn
+            (save-restriction
+              (narrow-to-region (car bounds) (cdr bounds))
+              (let ((fill-column (tlaplus-ts-mode--comment-fill-column width)))
+                (fill-region (point-min) (point-max))))
+            (tlaplus-ts-mode--box-region (car bounds) (cdr bounds) width t)
+            (tlaplus-ts-mode--set-unboxed-comment-positions nil))
+        (let ((box-start (if (markerp start) (marker-position start) start))
+              (box-end (if (markerp end) (marker-position end) end))
+              (unboxed-start (and bounds (marker-position (car bounds))))
+              (unboxed-end (and bounds (marker-position (cdr bounds)))))
+          (tlaplus-ts-mode--box-region box-start box-end width)
+          (when bounds
+            (cond
+             ;; Adjacent selections should leave the markers on the prose side.
+             ((= box-end unboxed-start) (set-marker (car bounds) (point)))
+             ((= box-start unboxed-end) (set-marker (cdr bounds) box-start))
+             ((and (< box-start unboxed-end) (> box-end unboxed-start))
+              (tlaplus-ts-mode--set-unboxed-comment-positions nil)))))))))
 
 (defun tlaplus-remove-comment-box ()
   "Remove a TLA+ comment box around point.
-Searches for the nearest box borders above and below point,
-validates that all lines are properly formatted comment lines,
-then removes the box formatting."
+Remember the editable text for `tlaplus-comment-box'."
   (interactive)
-  (let ((original-point (point))
-        (border-pattern "^(\\*\\*+\\*)[ \t]*$")
+  (let ((border-pattern "^(\\*\\*+\\*)[ \t]*$")
         (comment-line-pattern "^(\\* \\(.*\\) \\*)[ \t]*$")
-        top-line bottom-line)
-
+        top bottom)
     (save-excursion
-      ;; Find top border
-      (when (re-search-backward border-pattern nil t)
-        (setq top-line (line-number-at-pos)))
-
-      ;; Find bottom border
-      (goto-char original-point)
+      (setq top (re-search-backward border-pattern nil t)))
+    (save-excursion
       (when (re-search-forward border-pattern nil t)
-        (setq bottom-line (line-number-at-pos))))
-
-    ;; Check if borders were found
-    (if (not (and top-line bottom-line))
+        (setq bottom (line-beginning-position))))
+    (if (not (and top bottom))
         (message "No TLA+ comment box found.")
-
-      ;; Validate and remove the box
       (save-excursion
-        (let ((valid t))
-          ;; Check lines between borders
-          (goto-char (point-min))
-          (forward-line (- top-line 1))
-          (forward-line 1) ; Skip top border
-
-          (while (and valid (< (line-number-at-pos) bottom-line))
-            (unless (looking-at comment-line-pattern)
-              (setq valid nil)
-              (message "Non-comment line detected between borders. Aborting."))
+        (goto-char top)
+        (forward-line 1)
+        (let ((start (point)))
+          (while (and (< (point) bottom) (looking-at comment-line-pattern))
             (forward-line 1))
-
-          (when valid
-            ;; Work from bottom to top to preserve line numbers
-            ;; Delete bottom border
-            (goto-char (point-min))
-            (forward-line (- bottom-line 1))
-            (delete-region (line-beginning-position) (min (point-max) (1+ (line-end-position))))
-
-            ;; Delete top border
-            (goto-char (point-min))
-            (forward-line (- top-line 1))
-            (delete-region (line-beginning-position) (min (point-max) (1+ (line-end-position))))
-
-            ;; Process content lines (now 2 lines closer to top)
-            (goto-char (point-min))
-            (forward-line (- top-line 1))
-            (dotimes (_ (- bottom-line top-line 1))
-              (when (looking-at comment-line-pattern)
-                (replace-match "\\1" nil nil)
-                (end-of-line)
-                (delete-horizontal-space))
-              (forward-line 1))
-
-            (message "TLA+ comment box removed.")))))))
+          (if (and (< start bottom) (= (point) bottom))
+              (let ((end (copy-marker (1- bottom) t))
+                    (trailing-newline (< (line-end-position) (point-max))))
+                (tlaplus-ts-mode--change-comment-box t
+                  (delete-region bottom (line-beginning-position 2))
+                  ;; Delete only the delimiters and padding so point keeps
+                  ;; its position in the prose.
+                  (while (> (point) start)
+                    (forward-line -1)
+                    (looking-at comment-line-pattern)
+                    (let ((prefix-end (match-beginning 1)))
+                      (goto-char (match-end 1))
+                      (skip-chars-backward " \t" prefix-end)
+                      (delete-region (point) (line-end-position))
+                      (beginning-of-line)
+                      (delete-region (point) prefix-end)))
+                  (delete-region top start)
+                  (unless trailing-newline
+                    (delete-region end (1+ end)))
+                  (tlaplus-ts-mode--set-unboxed-comment-positions
+                   (cons top (marker-position end))))
+                (message "TLA+ comment box removed."))
+            (message "No valid TLA+ comment box found.")))))))
 
 (defun tlaplus-remove-pluscal-translation ()
   "Remove PlusCal translation blocks from the buffer.
