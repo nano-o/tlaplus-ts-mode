@@ -81,17 +81,18 @@
                            "one two three\nfour five six\nseven\nAfter == 2\n")))))
 
 (ert-deftest tlaplus-ts-rebox-prefers-an-active-selection ()
-  (let ((tlaplus-ts-mode-comment-box-width 14)
+  (let ((tlaplus-ts-mode-comment-box-width 18)
         (transient-mark-mode t))
-    (tlaplus-ts-test-with-buffer "alpha beta gamma delta\n"
+    (tlaplus-ts-test-with-buffer "alpha\nbeta\n"
       (tlaplus-comment-box (point-min) (point-max))
       (goto-char (point-min))
       (search-forward "beta")
       (call-interactively #'tlaplus-remove-comment-box)
       (goto-char (point-min))
-      (push-mark (line-end-position) t t)
+      (push-mark (save-excursion (forward-line 1) (line-end-position)) t t)
       (call-interactively #'tlaplus-comment-box)
-      (should (string-match-p (regexp-quote "(* alpha beta gamma delta *)")
+      ;; Filling would have joined the lines.
+      (should (string-match-p (regexp-quote "(* alpha        *)\n(* beta         *)")
                               (buffer-string)))
       (let ((boxed (buffer-string)))
         (deactivate-mark)
@@ -101,11 +102,11 @@
         (should (equal (buffer-string) boxed))))))
 
 (ert-deftest tlaplus-ts-rebox-keeps-tracking-across-adjacent-selection ()
-  (let ((tlaplus-ts-mode-comment-box-width 18)
+  (let ((tlaplus-ts-mode-comment-box-width 19)
         (transient-mark-mode t))
-    (tlaplus-ts-test-with-buffer "Adjacent text\nalpha beta gamma delta\nAfter == 2\n"
+    (tlaplus-ts-test-with-buffer "Adjacent text\nalpha beta\ngamma delta\nAfter == 2\n"
       (forward-line 1)
-      (tlaplus-comment-box (point) (line-beginning-position 2))
+      (tlaplus-comment-box (point) (line-beginning-position 3))
       (goto-char (point-min))
       (search-forward "beta")
       (call-interactively #'tlaplus-remove-comment-box)
@@ -148,7 +149,7 @@
 (ert-deftest tlaplus-ts-comment-box-undo-redo ()
   (let ((transient-mark-mode t)
         (tlaplus-ts-mode-comment-box-width 18))
-    (tlaplus-ts-test-with-buffer "alpha beta gamma delta\n"
+    (tlaplus-ts-test-with-buffer "alpha beta\ngamma delta\n"
       (tlaplus-comment-box (point-min) (point-max))
       (let ((first-box (buffer-string))
             (last-command nil))
@@ -163,7 +164,7 @@
           (should-not (tlaplus-ts-test-unboxed-comment-text "beta"))
           (undo-redo 1)
           (should (equal (tlaplus-ts-test-unboxed-comment-text "beta")
-                         "alpha beta gamma delta")))
+                         "alpha beta\ngamma delta")))
         (undo-boundary)
         (goto-char (point-min))
         (search-forward "beta")
@@ -175,10 +176,84 @@
             (undo-boundary)
             (undo-only 1)
             (should (equal (tlaplus-ts-test-unboxed-comment-text "beta")
-                           "alpha beta revised gamma delta"))
+                           "alpha beta revised\ngamma delta"))
             (undo-redo 1)
             (should (equal (buffer-string) filled-box))
             (should-not (tlaplus-ts-test-unboxed-comment-text "beta"))))))))
+
+(ert-deftest tlaplus-ts-box-paragraph-at-point ()
+  (let ((tlaplus-ts-mode-comment-box-width 20)
+        (transient-mark-mode t))
+    (tlaplus-ts-test-with-buffer
+        "Before == 1\n\nalpha beta gamma delta\nepsilon\n\nAfter == 2\n"
+      (let ((original (buffer-string))
+            (last-command nil))
+        (buffer-enable-undo)
+        (search-forward "gamma")
+        (call-interactively #'tlaplus-comment-box)
+        (should (equal (buffer-string)
+                       (concat "Before == 1\n\n"
+                               "(******************)\n"
+                               "(* alpha beta     *)\n"
+                               "(* gamma delta    *)\n"
+                               "(* epsilon        *)\n"
+                               "(******************)\n"
+                               "\nAfter == 2\n")))
+        (should-not (tlaplus-ts-mode--active-unboxed-comment-bounds))
+        ;; One undo restores the paragraph.
+        (undo-boundary)
+        (undo-only 1)
+        (should (equal (buffer-string) original))))))
+
+(ert-deftest tlaplus-ts-box-line-comment-paragraph ()
+  (let ((tlaplus-ts-mode-comment-box-width 20))
+    (tlaplus-ts-test-with-buffer "\\* alpha beta\n\\*\n\\* gamma\n\nOp == 1\n\n\\* kept\nx \\* y\n"
+      (search-forward "beta")
+      (call-interactively #'tlaplus-comment-box)
+      (should (string-prefix-p (concat "(******************)\n"
+                                       "(* alpha beta     *)\n"
+                                       "(*                *)\n"
+                                       "(* gamma          *)\n"
+                                       "(******************)\n"
+                                       "\nOp == 1\n")
+                               (buffer-string)))
+      ;; A paragraph with a line that is not a line comment keeps its markers.
+      (search-forward "kept")
+      (call-interactively #'tlaplus-comment-box)
+      (should (string-suffix-p "(* \\* kept x \\* y *)\n(******************)\n"
+                               (buffer-string))))))
+
+;; Boxing a region does not fill it, so a line wider than the box is refused.
+(ert-deftest tlaplus-ts-box-region-refuses-wide-line ()
+  (let ((tlaplus-ts-mode-comment-box-width 14)
+        (text "Before == 1\nalpha\nbeta gamma\nAfter == 2\n"))
+    (tlaplus-ts-test-with-buffer text
+      (forward-line 1)
+      (let ((err (should-error
+                  (tlaplus-comment-box (point) (line-beginning-position 3))
+                  :type 'user-error)))
+        (should (string-prefix-p "Line 3 is 10 columns wide, but a box of width 14 holds 8"
+                                 (cadr err))))
+      (should (equal (buffer-string) text))
+      (tlaplus-comment-box (point) (line-beginning-position 3) 16)
+      (should (equal (mapcar #'string-width
+                             (butlast (cdr (split-string (buffer-string) "\n" t))))
+                     (make-list 4 16))))))
+
+;; A refused paragraph leaves the text and the tracked comment as they were.
+(ert-deftest tlaplus-ts-box-paragraph-refuses-unbreakable-word ()
+  (let ((tlaplus-ts-mode-comment-box-width 14)
+        (text "\\* see https://example.org\n"))
+    (tlaplus-ts-test-with-buffer text
+      (should-error (call-interactively #'tlaplus-comment-box) :type 'user-error)
+      (should (equal (buffer-string) text))
+      (should-not (tlaplus-ts-mode--unboxed-comment-positions)))))
+
+(ert-deftest tlaplus-ts-box-paragraph-refusals ()
+  (tlaplus-ts-test-with-buffer "alpha\n\nbeta\n"
+    (forward-line 1)
+    (should-error (call-interactively #'tlaplus-comment-box) :type 'user-error)
+    (should (equal (buffer-string) "alpha\n\nbeta\n"))))
 
 (ert-deftest tlaplus-ts-undo-unbox-restores-previous-comment ()
   (tlaplus-ts-test-with-buffer "alpha\nBetween == 1\nbeta\n"
@@ -618,6 +693,105 @@
               (should (eq opened (tlaplus-ts-mode--jar-module jar "TestStandard"))))))
       (when (buffer-live-p opened) (kill-buffer opened))
       (delete-directory root t))))
+
+(defun tlaplus-ts-test-location-at (occurrence)
+  "Return the operator xref location for the name ending OCCURRENCE."
+  (goto-char (point-min))
+  (search-forward occurrence)
+  (backward-char)
+  (when (eq (tlaplus-ts-mode--xref-backend) 'tlaplus-ts-operator)
+    (let ((item (car (xref-backend-definitions
+                      'tlaplus-ts-operator
+                      (xref-backend-identifier-at-point 'tlaplus-ts-operator)))))
+      (and item (xref-item-location item)))))
+
+(defmacro tlaplus-ts-test-with-modules (modules &rest body)
+  "Write MODULES, an alist of names and texts, to a temporary Git root.
+Run BODY with `root' bound to its directory."
+  (declare (indent 1))
+  `(let ((root (file-name-as-directory (make-temp-file "tlaplus-imports-" t)))
+         (tlaplus-ts-mode-module-search-path nil)
+         (process-environment (copy-sequence process-environment)))
+     (unwind-protect
+         (progn
+           (setenv "TLA_LIBRARY" nil)
+           (setenv "TLA2TOOLS_JAR" nil)
+           (make-directory (expand-file-name ".git" root))
+           (pcase-dolist (`(,name . ,text) ,modules)
+             (with-temp-file (expand-file-name (concat name ".tla") root)
+               (insert text)))
+           ,@body)
+       (delete-directory root t))))
+
+(ert-deftest tlaplus-ts-xref-operator-in-imported-modules ()
+  (skip-unless (treesit-language-available-p 'tlaplus))
+  (tlaplus-ts-test-with-modules
+      '(("Base" . "---- MODULE Base ----\nEXTENDS Deep\nCONSTANTS Nodes, Weight(_)\nOp(x) == x\nLOCAL Hidden == 1\nLOCAL INSTANCE Private\nINSTANCE Shared\nTHEOREM Claim == TRUE\n====\n")
+        ("Deep" . "---- MODULE Deep ----\nEXTENDS Base\nDeepOp == 2\n====\n")
+        ("Private" . "---- MODULE Private ----\nSecret == 3\n====\n")
+        ("Shared" . "---- MODULE Shared ----\nVARIABLE state\nPublic == 4\n====\n")
+        ("Mine" . "---- MODULE Mine ----\nMineOp == 5\n====\n"))
+    (tlaplus-ts-test-with-imenu
+        (concat "---- MODULE Sample ----\nEXTENDS Base\nLOCAL INSTANCE Mine\n"
+                "Use == Op(Nodes) + Weight(DeepOp) + Public + state + MineOp\n"
+                "Hide == Hidden + Secret + Missing\n"
+                "Bound(Op) == Op\n"
+                "THEOREM Mine2 == Use BY Claim\n====\n")
+      (setq default-directory root)
+      (pcase-dolist (`(,occurrence ,module ,line ,column)
+                     '(("Use == Op" "Base" 4 0)
+                       ("(Nodes" "Base" 3 10)
+                       ("+ Weight" "Base" 3 17)
+                       ("(DeepOp" "Deep" 3 0)
+                       ("+ Public" "Shared" 3 0)
+                       ("+ state" "Shared" 2 9)
+                       ("+ MineOp" "Mine" 2 0)
+                       ("BY Claim" "Base" 8 8)))
+        (let ((location (tlaplus-ts-test-location-at occurrence)))
+          (should location)
+          (should (equal (xref-file-location-file location)
+                         (expand-file-name (concat module ".tla") root)))
+          (should (equal (list (xref-file-location-line location)
+                               (xref-file-location-column location))
+                         (list line column)))))
+      ;; LOCAL definitions and LOCAL INSTANCE do not reach importers, the
+      ;; import cycle between Base and Deep ends, and a parameter shadows
+      ;; an imported operator.
+      (dolist (occurrence '("Hidden" "Secret" "Missing" "Bound(Op) == Op"))
+        (should-not (tlaplus-ts-test-location-at occurrence))))))
+
+(ert-deftest tlaplus-ts-xref-operator-in-visited-module ()
+  (skip-unless (treesit-language-available-p 'tlaplus))
+  (tlaplus-ts-test-with-modules
+      '(("Base" . "---- MODULE Base ----\nOp == 1\n====\n"))
+    (let ((visited (find-file-noselect (expand-file-name "Base.tla" root))))
+      (unwind-protect
+          (progn
+            ;; Unsaved edits in a buffer visiting the module count.
+            (with-current-buffer visited
+              (goto-char (point-min))
+              (search-forward "Op == 1\n")
+              (insert "Added == 2\n"))
+            (tlaplus-ts-test-with-imenu
+                "---- MODULE Sample ----\nEXTENDS Base\nUse == Op + Added\n====\n"
+              (setq default-directory root)
+              (let ((marker (xref-location-marker (tlaplus-ts-test-location-at "+ Added"))))
+                (should (eq (marker-buffer marker) visited))
+                (with-current-buffer visited
+                  (goto-char marker)
+                  (should (looking-at "Added == 2"))))))
+        (with-current-buffer visited (set-buffer-modified-p nil))
+        (kill-buffer visited)))))
+
+(ert-deftest tlaplus-ts-xref-local-theorems-and-declarations ()
+  (tlaplus-ts-test-with-imenu
+      "---- MODULE Sample ----\nCONSTANT Limit\nVARIABLE count\nM == INSTANCE Other\nLEMMA Step == count <= Limit\nTHEOREM Main == TRUE BY Step DEF M\n====\n"
+    (dolist (entry '(("<= Limit" "Limit\n") ("Step == count" "count\n")
+                     ("BY Step" "Step ==") ("DEF M" "M ==")))
+      (let ((marker (xref-location-marker (tlaplus-ts-test-location-at (car entry)))))
+        (should (eq (marker-buffer marker) (current-buffer)))
+        (goto-char marker)
+        (should (looking-at (regexp-quote (nth 1 entry))))))))
 
 (provide 'tlaplus-ts-mode-tests)
 ;;; tlaplus-ts-mode-tests.el ends here

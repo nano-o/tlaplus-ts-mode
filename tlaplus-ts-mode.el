@@ -6,7 +6,7 @@
 ;;
 ;; Author: Giuliano Losa
 ;; Created: November 16, 2025
-;; Modified: December 4, 2026
+;; Modified: December 13, 2026
 ;; Version: 0.0.1
 ;; Keywords: languages
 ;; Package-Requires: ((emacs "29.1"))
@@ -265,12 +265,14 @@ Do not descend into expressions, proofs, comments, or nested modules."
                           (treesit-node-eq node (car (treesit-node-children parent t))))))
         (treesit-node-text node t)))))
 
-(defun tlaplus-ts-mode--module-paths ()
-  "Return module search paths in precedence order."
+(defun tlaplus-ts-mode--module-paths (&optional directory)
+  "Return module search paths in precedence order.
+Start from DIRECTORY, by default the current buffer's directory."
   (let* ((directory (file-name-as-directory
-                     (expand-file-name (or (and buffer-file-name
-                                               (file-name-directory buffer-file-name))
-                                          default-directory))))
+                     (expand-file-name (or directory
+                                           (and buffer-file-name
+                                                (file-name-directory buffer-file-name))
+                                           default-directory))))
          (root (or (locate-dominating-file directory ".git") directory))
          (parent directory)
          directories)
@@ -378,16 +380,33 @@ Do not descend into expressions, proofs, comments, or nested modules."
                          (tlaplus-ts-mode--binds-name-p binding name)))
                   (treesit-node-children scope t)))))
 
+(defun tlaplus-ts-mode--defined-names (node)
+  "Return the name nodes defined by NODE, a unit of a module or a LET.
+Cover operators, functions, named instances, theorems, constants and
+variables, including LOCAL definitions."
+  (when (equal (treesit-node-type node) "local_definition")
+    (setq node (treesit-node-child node 0 t)))
+  (pcase (and node (treesit-node-type node))
+    ((or "operator_definition" "function_definition" "module_definition" "theorem")
+     (when-let* ((name (treesit-node-child-by-field-name node "name")))
+       (list name)))
+    ((or "constant_declaration" "variable_declaration")
+     (tlaplus-ts-mode--declaration-names node))))
+
 (defun tlaplus-ts-mode--find-operator-name (nodes name)
   "Return the definition name matching NAME among NODES."
   (cl-some (lambda (node)
-             (let ((identifier (tlaplus-ts-mode--operator-name node)))
-               (when (and identifier (equal (treesit-node-text identifier t) name))
-                 identifier)))
+             (cl-find name (tlaplus-ts-mode--defined-names node)
+                      :key (lambda (identifier) (treesit-node-text identifier t))
+                      :test #'equal))
            nodes))
 
-(defun tlaplus-ts-mode--operator-definition (&optional name)
-  "Find the definition of NAME, defaulting to the operator at point."
+(defun tlaplus-ts-mode--operator-scope (&optional name)
+  "Resolve NAME, defaulting to the operator at point, in the current module.
+Return (definition NAME NODE) when the module or an enclosing LET
+defines it at NODE, (module NAME MODULE) when it is free in MODULE and
+may come from an imported module, and nil when no reference is at point
+or a parameter or bound variable shadows it."
   (save-restriction
     (widen)
     (when-let* ((reference (tlaplus-ts-mode--operator-reference-at-point)))
@@ -399,7 +418,11 @@ Do not descend into expressions, proofs, comments, or nested modules."
             (pcase (treesit-node-type scope)
               ("module"
                (throw 'definition
-                      (tlaplus-ts-mode--find-operator-name (treesit-node-children scope t) name)))
+                      (let ((definition (tlaplus-ts-mode--find-operator-name
+                                         (treesit-node-children scope t) name)))
+                        (if definition
+                            (list 'definition name definition)
+                          (list 'module name scope)))))
               ("let_in"
                ;; LET definitions are visible in later definitions and in IN.
                ;; A RECURSIVE declaration also makes its operator visible earlier.
@@ -416,16 +439,158 @@ Do not descend into expressions, proofs, comments, or nested modules."
                                   earlier)))
                  (when-let* ((definition (tlaplus-ts-mode--find-operator-name
                                           (if recursive children earlier) name)))
-                   (throw 'definition definition))))
+                   (throw 'definition (list 'definition name definition)))))
               (_ (when (tlaplus-ts-mode--shadows-operator-p scope child name)
                    (throw 'definition nil))))
             (setq child scope
                   scope (treesit-node-parent scope))))))))
 
+(defun tlaplus-ts-mode--operator-definition (&optional name)
+  "Find the definition of NAME in the current module.
+NAME defaults to the operator at point."
+  (pcase (tlaplus-ts-mode--operator-scope name)
+    (`(definition ,_ ,node) node)))
+
+;;; Definitions in imported modules
+
+(defun tlaplus-ts-mode--module-source (name &optional directory)
+  "Return the file or standard-module buffer of the module called NAME.
+Search from DIRECTORY as `tlaplus-ts-mode--module-paths' does.  Return
+nil if NAME is not a module name or no module of that name is found."
+  (when (string-match-p (rx string-start (+ (any alnum "_")) string-end) name)
+    (let ((paths (tlaplus-ts-mode--module-paths directory)))
+      (or (cl-loop for path in paths
+                   for candidate = (expand-file-name (concat name ".tla") path)
+                   when (and (file-directory-p path) (file-readable-p candidate)
+                             (not (file-directory-p candidate)))
+                   return candidate)
+          (cl-loop for path in paths
+                   for jar = (if (file-directory-p path)
+                                 (expand-file-name "tla2tools.jar" path)
+                               path)
+                   when (file-readable-p jar)
+                   thereis (tlaplus-ts-mode--jar-module jar name))))))
+
+(defun tlaplus-ts-mode--main-module (root)
+  "Return the outermost module under ROOT, a parse tree of a whole file.
+An unfinished edit can make the whole module an ERROR node; return
+ROOT itself then."
+  (if (equal (treesit-node-type root) "ERROR")
+      root
+    (cl-find-if (lambda (node) (member (treesit-node-type node) '("module" "ERROR")))
+                (treesit-node-children root t))))
+
+(defun tlaplus-ts-mode--module-imports (module &optional exported)
+  "Return the names of the modules that MODULE extends or instantiates.
+Keep source order and omit named instances, whose definitions are only
+reachable with `!'.  With EXPORTED, also omit LOCAL INSTANCE, whose
+definitions are not visible in modules that extend MODULE."
+  (let (names)
+    (dolist (node (treesit-node-children module t))
+      (let ((local (equal (treesit-node-type node) "local_definition")))
+        (when local
+          (setq node (treesit-node-child node 0 t)))
+        (pcase (and node (treesit-node-type node))
+          ("extends"
+           (dolist (identifier (treesit-node-children node t))
+             (when (equal (treesit-node-type identifier) "identifier_ref")
+               (push (treesit-node-text identifier t) names))))
+          ("instance"
+           (unless (and local exported)
+             (when-let* ((identifier (treesit-node-child node 0 t)))
+               (push (treesit-node-text identifier t) names)))))))
+    (nreverse names)))
+
+(defun tlaplus-ts-mode--index-module (module)
+  "Index the names that MODULE exports, in the current buffer.
+Return (DEFINITIONS . IMPORTS).  DEFINITIONS maps each name that MODULE
+defines without LOCAL to (POSITION LINE COLUMN).  IMPORTS lists the
+modules whose definitions MODULE passes on to modules that extend it."
+  (let (definitions)
+    (dolist (node (treesit-node-children module t))
+      (unless (equal (treesit-node-type node) "local_definition")
+        (dolist (identifier (tlaplus-ts-mode--defined-names node))
+          (let ((position (treesit-node-start identifier)))
+            (unless (assoc (treesit-node-text identifier t) definitions)
+              (push (list (treesit-node-text identifier t)
+                          position
+                          (line-number-at-pos position t)
+                          (save-excursion (goto-char position) (current-column)))
+                    definitions))))))
+    (cons (nreverse definitions)
+          (tlaplus-ts-mode--module-imports module t))))
+
+(defvar tlaplus-ts-mode--index-cache (make-hash-table :test #'equal)
+  "Indexes of imported modules, keyed by file name or buffer.
+Each value is (STAMP . INDEX); STAMP changes when the source does.")
+
+(defun tlaplus-ts-mode--source-index (source)
+  "Return the index of the module in SOURCE, a file name or a buffer.
+Read a file from the buffer visiting it, if any, so that unsaved edits
+count.  See `tlaplus-ts-mode--index-module' for the format."
+  (let* ((buffer (if (bufferp source) source (find-buffer-visiting source)))
+         (stamp (if buffer
+                    (cons buffer (buffer-chars-modified-tick buffer))
+                  (file-attribute-modification-time (file-attributes source))))
+         (cached (gethash source tlaplus-ts-mode--index-cache)))
+    (if (and cached (equal (car cached) stamp))
+        (cdr cached)
+      (let ((index
+             (with-temp-buffer
+               (if buffer
+                   (insert (with-current-buffer buffer
+                             (save-restriction
+                               (widen)
+                               (buffer-substring-no-properties (point-min) (point-max)))))
+                 (insert-file-contents source))
+               (when-let* ((module (tlaplus-ts-mode--main-module
+                                    (treesit-parser-root-node
+                                     (treesit-parser-create 'tlaplus)))))
+                 (tlaplus-ts-mode--index-module module)))))
+        (puthash source (cons stamp index) tlaplus-ts-mode--index-cache)
+        index))))
+
+(defun tlaplus-ts-mode--imported-location (name modules directory &optional seen)
+  "Return the xref location where one of MODULES defines NAME, or nil.
+Search the modules in order, each followed by the modules it extends or
+instantiates without LOCAL, depth first.  Look for module files from
+DIRECTORY.  SEEN holds the sources already searched."
+  (let ((seen (or seen (make-hash-table :test #'equal))))
+    (cl-loop
+     for module in modules
+     for source = (tlaplus-ts-mode--module-source module directory)
+     thereis
+     (when (and source (not (gethash source seen)))
+       (puthash source t seen)
+       (pcase-let* ((`(,definitions . ,imports) (tlaplus-ts-mode--source-index source))
+                    (`(,position ,line ,column) (cdr (assoc name definitions)))
+                    (buffer (if (bufferp source) source (find-buffer-visiting source))))
+         (cond
+          ((and position buffer) (xref-make-buffer-location buffer position))
+          (position (xref-make-file-location source line column))
+          (t (tlaplus-ts-mode--imported-location
+              name imports
+              (if (bufferp source)
+                  (buffer-local-value 'default-directory source)
+                (file-name-directory source))
+              seen))))))))
+
+(defun tlaplus-ts-mode--operator-location (&optional name)
+  "Return the xref location of the definition of NAME, or nil.
+NAME defaults to the operator at point.  Look in the current module,
+then in the modules it extends or instantiates."
+  (when (treesit-ready-p 'tlaplus t)
+    (pcase (tlaplus-ts-mode--operator-scope name)
+      (`(definition ,_ ,node)
+       (xref-make-buffer-location (current-buffer) (treesit-node-start node)))
+      (`(module ,name ,module)
+       (tlaplus-ts-mode--imported-location
+        name (tlaplus-ts-mode--module-imports module) nil)))))
+
 (defun tlaplus-ts-mode--xref-backend ()
-  "Provide navigation for module imports and locally defined operators."
+  "Provide navigation for module imports and defined operators."
   (cond ((tlaplus-ts-mode--module-at-point) 'tlaplus-ts-module)
-        ((tlaplus-ts-mode--operator-definition) 'tlaplus-ts-operator)))
+        ((tlaplus-ts-mode--operator-location) 'tlaplus-ts-operator)))
 
 (cl-defmethod xref-backend-identifier-at-point ((_backend (eql tlaplus-ts-operator)))
   (save-restriction
@@ -434,34 +599,21 @@ Do not descend into expressions, proofs, comments, or nested modules."
       (treesit-node-text node t))))
 
 (cl-defmethod xref-backend-definitions ((_backend (eql tlaplus-ts-operator)) name)
-  (when-let* ((node (tlaplus-ts-mode--operator-definition name)))
-    (list (xref-make name (xref-make-buffer-location (current-buffer) (treesit-node-start node))))))
+  (when-let* ((location (tlaplus-ts-mode--operator-location name)))
+    (list (xref-make name location))))
 
 (cl-defmethod xref-backend-identifier-at-point ((_backend (eql tlaplus-ts-module)))
   (tlaplus-ts-mode--module-at-point))
 
 (cl-defmethod xref-backend-definitions ((_backend (eql tlaplus-ts-module)) name)
-  (when (string-match-p (rx string-start (+ (any alnum "_")) string-end) name)
-    (let* ((local (tlaplus-ts-mode--local-module name))
-           (paths (tlaplus-ts-mode--module-paths))
-           (file (cl-loop for path in paths
-                          for candidate = (expand-file-name (concat name ".tla") path)
-                          when (and (file-directory-p path) (file-readable-p candidate)
-                                    (not (file-directory-p candidate)))
-                          return candidate))
-           (location
-            (cond
-             (local (xref-make-buffer-location (current-buffer) local))
-             (file (xref-make-file-location file 1 0))
-             (t
-              (cl-loop for path in paths
-                       for jar = (if (file-directory-p path)
-                                     (expand-file-name "tla2tools.jar" path)
-                                   path)
-                       when (file-readable-p jar)
-                       thereis (when-let* ((buffer (tlaplus-ts-mode--jar-module jar name)))
-                                 (xref-make-buffer-location buffer 1)))))))
-      (when location (list (xref-make name location))))))
+  (let* ((local (tlaplus-ts-mode--local-module name))
+         (source (unless local (tlaplus-ts-mode--module-source name)))
+         (location
+          (cond
+           (local (xref-make-buffer-location (current-buffer) local))
+           ((bufferp source) (xref-make-buffer-location source 1))
+           (source (xref-make-file-location source 1 0)))))
+    (when location (list (xref-make name location)))))
 
 (defun tlaplus-ts-mode-newline ()
   "Insert a newline and keep indentation.
@@ -575,18 +727,28 @@ If point is between `{` and `}`, open a blank line and indent the closing brace.
   "Box the text between START and END at WIDTH.
 When REBOX is non-nil, END is before the comment's final newline."
   (let* ((border (concat "(*" (make-string (- width 4) ?*) "*)"))
+         (room (- width tlaplus-ts-mode--comment-box-margin))
          (text (buffer-substring start end))
          (text (if (and (not rebox) (string-suffix-p "\n" text))
                    (substring text 0 -1)
                  text))
-         (wrapped-lines nil))
-    (dolist (line (split-string text "\n"))
-      (let ((padding (max 0 (- width tlaplus-ts-mode--comment-box-margin
-                               (string-width line)))))
-        (push (format "(* %s%s *)" line (make-string padding ?\s)) wrapped-lines)))
+         (lines (split-string text "\n"))
+         (line-number (line-number-at-pos start t)))
+    ;; Refuse before changing the buffer, so that no line sticks out.
+    (dolist (line lines)
+      (when (> (string-width line) room)
+        (user-error "Line %d is %d columns wide, but a box of width %d holds %d; \
+rewrap it or give a wider box as a prefix argument"
+                    line-number (string-width line) width room))
+      (setq line-number (1+ line-number)))
     (delete-region start end)
     (goto-char start)
-    (insert border "\n" (mapconcat #'identity (nreverse wrapped-lines) "\n") "\n" border)
+    (insert border "\n"
+            (mapconcat (lambda (line)
+                         (format "(* %s%s *)" line
+                                 (make-string (- room (string-width line)) ?\s)))
+                       lines "\n")
+            "\n" border)
     (save-restriction
       (when rebox (widen))
       (cond
@@ -594,12 +756,52 @@ When REBOX is non-nil, END is before the comment's final newline."
        ((eq (char-after) ?\n) (forward-char 1))
        ((not (eobp)) (insert "\n"))))))
 
+(defun tlaplus-ts-mode--paragraph-at-point ()
+  "Return (START . END) of the paragraph at point for `tlaplus-comment-box'.
+The paragraph is the run of non-blank lines around point.  END is at the
+end of its last line.  Signal a `user-error' if point is on a blank line
+or the paragraph is part of a comment box."
+  (save-excursion
+    (beginning-of-line)
+    (when (looking-at-p "[ \t]*$")
+      (user-error "Select text to box, or place point in a paragraph"))
+    (let ((start (save-excursion
+                   (if (re-search-backward "^[ \t]*$" nil t)
+                       (line-beginning-position 2)
+                     (point-min))))
+          (end (save-excursion
+                 (end-of-line)
+                 (if (re-search-forward "^[ \t]*$" nil t)
+                     (1- (match-beginning 0))
+                   (point-max)))))
+      (goto-char start)
+      (when (re-search-forward "^[ \t]*(\\*.*\\*)[ \t]*$" end t)
+        (user-error "Point is in a comment box; remove it with `tlaplus-remove-comment-box'"))
+      (cons start end))))
+
+(defun tlaplus-ts-mode--uncomment-lines (start end)
+  "Drop line-comment markers between START and END if every line has one."
+  (save-excursion
+    (goto-char start)
+    (let ((marker (rx line-start (* blank) "\\*" (? " "))))
+      (when (cl-loop while (< (point) end)
+                     always (looking-at-p marker)
+                     do (forward-line 1))
+        (goto-char start)
+        (while (re-search-forward marker end t)
+          (replace-match ""))))))
+
 (defun tlaplus-comment-box (start end &optional width)
   "Wrap the region between START and END in a TLA+ comment box.
 Interactively, with no active region, fill and rebox the unboxed
-comment at point.  WIDTH defaults to `tlaplus-ts-mode-comment-box-width'.
+comment at point, or else fill and box the paragraph at point: the
+lines around point up to blank lines.  If every line of the paragraph
+is a line comment, drop the comment markers.
+WIDTH defaults to `tlaplus-ts-mode-comment-box-width'.
 A numeric prefix argument sets the width for this invocation.
-When boxing a region, long lines keep their text and can extend past the border."
+A region is boxed as it stands, without filling, so that its layout
+is kept.  If a line is too wide for the box, signal a `user-error' and
+leave the buffer unchanged."
   (interactive
    (let ((width (and current-prefix-arg (prefix-numeric-value current-prefix-arg))))
      (if (or (use-region-p)
@@ -611,31 +813,44 @@ When boxing a region, long lines keep their text and can extend past the border.
   (setq width (or width tlaplus-ts-mode-comment-box-width))
   (unless (and (integerp width) (>= width 6))
     (user-error "TLA+ comment box width must be an integer of at least 6"))
-  (let ((bounds (tlaplus-ts-mode--active-unboxed-comment-bounds))
-        (rebox (and (null start) (null end))))
-    (when (and rebox (not (tlaplus-ts-mode--unboxed-comment-at-point)))
-      (user-error "Select text to box or place point in an unboxed comment"))
-    (tlaplus-ts-mode--change-comment-box bounds
-      (if rebox
-          (progn
-            (save-restriction
-              (narrow-to-region (car bounds) (cdr bounds))
-              (let ((fill-column (tlaplus-ts-mode--comment-fill-column width)))
-                (fill-region (point-min) (point-max))))
-            (tlaplus-ts-mode--box-region (car bounds) (cdr bounds) width t)
-            (tlaplus-ts-mode--set-unboxed-comment-positions nil))
-        (let ((box-start (if (markerp start) (marker-position start) start))
-              (box-end (if (markerp end) (marker-position end) end))
-              (unboxed-start (and bounds (marker-position (car bounds))))
-              (unboxed-end (and bounds (marker-position (cdr bounds)))))
-          (tlaplus-ts-mode--box-region box-start box-end width)
-          (when bounds
-            (cond
-             ;; Adjacent selections should leave the markers on the prose side.
-             ((= box-end unboxed-start) (set-marker (car bounds) (point)))
-             ((= box-start unboxed-end) (set-marker (cdr bounds) box-start))
-             ((and (< box-start unboxed-end) (> box-end unboxed-start))
-              (tlaplus-ts-mode--set-unboxed-comment-positions nil)))))))))
+  (let* ((bounds (tlaplus-ts-mode--active-unboxed-comment-bounds))
+         (saved (tlaplus-ts-mode--unboxed-comment-positions))
+         (rebox (and (null start) (null end)))
+         (paragraph (and rebox
+                         (not (tlaplus-ts-mode--unboxed-comment-at-point))
+                         (tlaplus-ts-mode--paragraph-at-point))))
+    ;; A refusal undoes the text changes but not the marker moves, so
+    ;; restore the comment that was tracked before.
+    (condition-case err
+        (tlaplus-ts-mode--change-comment-box (or bounds paragraph)
+          (if rebox
+              (progn
+                (when paragraph
+                  ;; Track the paragraph inside the change group, so that undo
+                  ;; restores the comment tracked before.
+                  (tlaplus-ts-mode--set-unboxed-comment-positions paragraph)
+                  (setq bounds tlaplus-ts-mode--unboxed-comment-bounds)
+                  (tlaplus-ts-mode--uncomment-lines (car bounds) (cdr bounds)))
+                (save-restriction
+                  (narrow-to-region (car bounds) (cdr bounds))
+                  (let ((fill-column (tlaplus-ts-mode--comment-fill-column width)))
+                    (fill-region (point-min) (point-max))))
+                (tlaplus-ts-mode--box-region (car bounds) (cdr bounds) width t)
+                (tlaplus-ts-mode--set-unboxed-comment-positions nil))
+            (let ((box-start (if (markerp start) (marker-position start) start))
+                  (box-end (if (markerp end) (marker-position end) end))
+                  (unboxed-start (and bounds (marker-position (car bounds))))
+                  (unboxed-end (and bounds (marker-position (cdr bounds)))))
+              (tlaplus-ts-mode--box-region box-start box-end width)
+              (when bounds
+                (cond
+                 ;; Adjacent selections should leave the markers on the prose side.
+                 ((= box-end unboxed-start) (set-marker (car bounds) (point)))
+                 ((= box-start unboxed-end) (set-marker (cdr bounds) box-start))
+                 ((and (< box-start unboxed-end) (> box-end unboxed-start))
+                  (tlaplus-ts-mode--set-unboxed-comment-positions nil)))))))
+      (error (tlaplus-ts-mode--set-unboxed-comment-positions saved)
+             (signal (car err) (cdr err))))))
 
 (defun tlaplus-remove-comment-box ()
   "Remove a TLA+ comment box around point.

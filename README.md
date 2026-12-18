@@ -42,8 +42,9 @@ The mode activates automatically for `.tla` files. For an editing-only installat
 ## Use
 
 - `M-x imenu` lists module-level definitions, constants, variables, and imports.
-- `M-x xref-find-definitions` jumps to named operators and functions in the current module, including local `LET` definitions. It also opens module names in `EXTENDS` and `INSTANCE`.
-- `M-x tlaplus-comment-box` boxes the selected text. Customize `tlaplus-ts-mode-comment-box-width` to set both the box width and the default paragraph fill width. The default box is 77 columns wide.
+- `M-x xref-find-definitions` jumps to the definition of the name at point: an operator, function, theorem, named instance, constant, or variable. It looks in the current module, including local `LET` definitions, then in the modules it extends or instantiates, and in the modules those extend or instantiate in turn. `LOCAL` definitions and `LOCAL INSTANCE` imports are not visible from extending modules. Unsaved edits in a buffer visiting an imported module count.
+- On a module name in `EXTENDS` or `INSTANCE`, `M-x xref-find-definitions` opens that module.
+- `M-x tlaplus-comment-box` boxes the selected text as it stands, without filling it, and refuses if a line is too wide for the box. With no selection, it fills and boxes the paragraph at point, the lines around point up to blank lines. If every line of that paragraph is a `\*` line comment, the comment markers are dropped. Customize `tlaplus-ts-mode-comment-box-width` to set both the box width and the default paragraph fill width. The default box is 77 columns wide.
 - To edit a box, run `M-x tlaplus-remove-comment-box` inside it. Edit the text, then run `M-x tlaplus-comment-box` with point in that text and no active selection. It fills all paragraphs to the available width and restores the box. An active selection takes precedence.
 - `M-x tlaplus-remove-pluscal-translation` removes generated PlusCal translation blocks from the current buffer.
 
